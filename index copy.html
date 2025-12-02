@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Video + Haptic Player — Fallback Ready</title>
+<style>
+  :root{--bg:#000;--accent:#0a84ff}
+  html,body{height:100%;margin:0;font-family:system-ui,Segoe UI,Roboto,Arial}
+  body{background:var(--bg);color:#fff;display:flex;align-items:center;justify-content:center}
+  .wrap{width:92%;max-width:900px;padding:20px;box-sizing:border-box;text-align:center}
+  .player{background:#0b0b0b;padding:12px;border-radius:12px;box-shadow:0 6px 24px rgba(0,0,0,.6)}
+  video, iframe{width:100%;height:calc(56vw);max-height:540px;border-radius:8px;background:#000}
+  h1{font-size:18px;margin:6px 0 12px}
+  .controls{display:flex;gap:10px;justify-content:center;margin-top:12px}
+  button{padding:10px 14px;border-radius:8px;border:0;background:var(--accent);color:#fff;cursor:pointer}
+  .status{margin-top:10px;font-size:13px;color:#cfcfcf}
+  @media(min-width:700px){video,iframe{height:360px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="player" id="playerCard">
+    <h1>Video + Haptic Player — Auto & Fallback</h1>
+
+    <!-- Primary video element (we will attempt to use this first) -->
+    <div id="mediaContainer">
+      <video id="video" autoplay muted playsinline controls preload="metadata">
+        <!-- source added by JS -->
+        Your browser does not support HTML5 video.
+      </video>
+    </div>
+
+    <div class="controls">
+      <button id="retryBtn">Retry Detect</button>
+      <button id="forceIframeBtn">Force Preview (iframe)</button>
+      <button id="playHapticsBtn">Play Haptics Now</button>
+    </div>
+
+    <div class="status" id="status">Status: initializing…</div>
+  </div>
+</div>
+
+<script>
+/*
+  Behavior:
+  1. Try to use Drive direct-download URL in <video>.
+     - Wait for a 'canplaythrough' event or 'playing' within timeout.
+  2. If not playable, replace video with Drive preview <iframe>.
+  3. Load haptic file (direct-download URL). If Haptic API exists, use it; else fallback to navigator.vibrate pattern.
+  4. Haptics are triggered when video starts playing (or when Play Haptics Now pressed).
+*/
+
+/* --------- YOUR DRIVE FILE IDS (from your links) --------- */
+const VIDEO_FILE_ID = "1rXOj2uzoNb7zbG4mjGu7wVu88RQOp7kx";
+const HAPTIC_FILE_ID = "1P8qYTtoxN9KL34EQcsz2TK5cvH0jaLfJ";
+
+/* direct-download (may or may not stream depending on Drive behavior) */
+const directVideoUrl = `https://drive.google.com/uc?export=download&id=${VIDEO_FILE_ID}`;
+const directHapticUrl = `https://drive.google.com/uc?export=download&id=${HAPTIC_FILE_ID}`;
+
+/* Drive preview iframe URL (reliable for playback) */
+const previewIframeUrl = `https://drive.google.com/file/d/${VIDEO_FILE_ID}/preview?autoplay=1`;
+
+/* UI elements */
+const statusEl = document.getElementById('status');
+const mediaContainer = document.getElementById('mediaContainer');
+const video = document.getElementById('video');
+const retryBtn = document.getElementById('retryBtn');
+const forceIframeBtn = document.getElementById('forceIframeBtn');
+const playHapticsBtn = document.getElementById('playHapticsBtn');
+
+let hapticArrayBuffer = null;
+let usedFallbackIframe = false;
+
+/* Utility: update status text */
+function setStatus(txt){
+  statusEl.textContent = "Status: " + txt;
+  console.log(txt);
+}
+
+/* Attempt to use <video> with the direct link */
+async function tryVideoPlayback(timeoutMs = 6000){
+  usedFallbackIframe = false;
+  setStatus("Attempting direct <video> playback from Google Drive...");
+  // Set the source
+  video.pause();
+  video.removeAttribute('src');
+  while (video.firstChild) video.removeChild(video.firstChild);
+  const src = document.createElement('source');
+  src.src = directVideoUrl;
+  src.type = 'video/mp4';
+  video.appendChild(src);
+  // Load & try play
+  try{
+    video.load();
+  }catch(e){
+    console.warn("video.load() error", e);
+  }
+
+  // wait for playing / canplay / canplaythrough or timeout
+  let played = false;
+  function onPlaying(){ played = true; cleanup(); setStatus("Direct video playing (native <video>)"); }
+  function onCanPlay(){ /* not necessarily playing yet */ console.log("canplay"); }
+  function onCanPlayThrough(){ console.log("canplaythrough"); }
+  function onError(e){ console.warn("video error", e); }
+
+  video.addEventListener('playing', onPlaying, {once:true});
+  video.addEventListener('canplay', onCanPlay, {once:true});
+  video.addEventListener('canplaythrough', onCanPlayThrough, {once:true});
+  video.addEventListener('error', onError, {once:true});
+
+  let timeoutHandle = null;
+  const cleanup = () => {
+    clearTimeout(timeoutHandle);
+    video.removeEventListener('playing', onPlaying);
+    video.removeEventListener('canplay', onCanPlay);
+    video.removeEventListener('canplaythrough', onCanPlayThrough);
+    video.removeEventListener('error', onError);
+  };
+
+  // Try to .play() (browser may block if not muted; we start muted)
+  try {
+    const p = video.play();
+    if (p && p.catch) p.catch(err => console.log("play() rejected:", err));
+  } catch(err) {
+    console.log("video.play() threw:", err);
+  }
+
+  // Wait up to timeoutMs for playing flag
+  const promise = new Promise((resolve) => {
+    timeoutHandle = setTimeout(()=>{ resolve(false); cleanup(); }, timeoutMs);
+    // The playing listener will resolve by setting played=true and calling cleanup & status above.
+    // But we also poll 'played' variable
+    const poll = setInterval(()=>{
+      if(played){ clearInterval(poll); resolve(true); }
+    }, 150);
+  });
+
+  const success = await promise;
+  if(success){
+    return true;
+  } else {
+    setStatus("Direct video failed — switching to Drive preview iframe fallback.");
+    // Replace video with iframe
+    replaceWithIframe();
+    return false;
+  }
+}
+
+/* Replace the entire media container with an iframe preview */
+function replaceWithIframe(){
+  usedFallbackIframe = true;
+  mediaContainer.innerHTML = ''; // remove children (video)
+  const ifr = document.createElement('iframe');
+  ifr.src = previewIframeUrl;
+  ifr.width = "100%";
+  ifr.height = "360";
+  ifr.allow = "autoplay; fullscreen";
+  ifr.allowFullscreen = true;
+  ifr.style.border = '0';
+  mediaContainer.appendChild(ifr);
+  setStatus("Using Drive preview iframe (fallback). Autoplay depends on Drive/browser.");
+}
+
+/* Load haptic file as ArrayBuffer for Haptic API if possible */
+async function loadHapticFile(){
+  setStatus("Loading haptic file...");
+  try{
+    const res = await fetch(directHapticUrl, {method:'GET', mode:'cors'});
+    if(!res.ok) throw new Error('HTTP ' + res.status);
+    hapticArrayBuffer = await res.arrayBuffer();
+    setStatus("Haptic file loaded (raw). Ready to play on supported devices.");
+  }catch(err){
+    console.warn("Failed to load haptic:", err);
+    hapticArrayBuffer = null;
+    setStatus("Could not load haptic file. Vibration fallback will be used if available.");
+  }
+}
+
+/* Try to play haptics:
+   - If the (non-standard) Haptic API is present (window.Haptic), attempt to use it with ArrayBuffer.
+   - Otherwise fallback to navigator.vibrate() with a simple pattern synced to the video start.
+   Note: Haptic API support is rare; this code gracefully falls back.
+*/
+async function playHapticsFallback(){
+  if(window.Haptic && hapticArrayBuffer){
+    setStatus("Attempting Haptic API playback...");
+    try{
+      const h = new Haptic();
+      // many Haptic APIs expect an ArrayBuffer or special format — we pass what we have and catch failures
+      await h.play(hapticArrayBuffer);
+      setStatus("Haptic API played the file.");
+      return;
+    }catch(err){
+      console.warn("Haptic.play failed:", err);
+      // continue to vibrate fallback
+    }
+  }
+
+  // Vibrate fallback (simple pattern)
+  if(navigator.vibrate){
+    setStatus("Using vibration fallback (navigator.vibrate).");
+    // Simple pattern: short pulses while video is playing.
+    // Option: sync pattern to video duration — for simplicity pulse for first 2 seconds immediately.
+    navigator.vibrate([100, 80, 100, 80, 200]);
+  } else {
+    setStatus("No haptic/vibration support available on this device.");
+  }
+}
+
+/* Hook: when video begins playing, trigger haptics if available */
+function hookVideoStartToHaptics(){
+  // If we replaced with iframe, we cannot detect iframe internal play easily.
+  if(usedFallbackIframe) return;
+  video.addEventListener('playing', async () => {
+    setStatus("Video started — attempting to play haptics.");
+    await playHapticsFallback();
+  }, {once:true});
+}
+
+/* Buttons */
+retryBtn.addEventListener('click', async () => {
+  setStatus("Retrying detection...");
+  // restore video element if iframe was used
+  if(usedFallbackIframe){
+    mediaContainer.innerHTML = '';
+    mediaContainer.appendChild(video);
+    usedFallbackIframe = false;
+  }
+  await tryVideoPlayback();
+  hookVideoStartToHaptics();
+});
+forceIframeBtn.addEventListener('click', () => {
+  replaceWithIframe();
+});
+playHapticsBtn.addEventListener('click', async () => {
+  await playHapticsFallback();
+});
+
+/* INITIALIZE: load haptic file, then try video */
+(async function init(){
+  await loadHapticFile();
+  const ok = await tryVideoPlayback(6500);
+  if(ok){
+    // hook starting haptics
+    hookVideoStartToHaptics();
+  } else {
+    // cannot detect play on <video>; fallback already applied
+    // Some browsers/Drive preview may autoplay inside iframe; we can't control haptics there
+  }
+})();
+</script>
+</body>
+</html>
